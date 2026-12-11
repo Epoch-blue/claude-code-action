@@ -211,10 +211,10 @@ describe("git-config", () => {
       expect(remoteUrl()).toContain("x-access-token:test-token@");
     });
 
-    test("removes the header from a credentials file under include.path", async () => {
+    test("removes the header from any include.path file", async () => {
       git(["config", "--local", "--unset-all", EXTRAHEADER_KEY]);
       const credentialsPath = writeHeaderFile(
-        join(runnerTemp, "git-credentials-abc.config"),
+        join(tempDir, "included with space.config"),
       );
       git(["config", "--local", "include.path", credentialsPath]);
 
@@ -226,7 +226,7 @@ describe("git-config", () => {
       expect(effectiveConfig(EXTRAHEADER_KEY)).toBe("");
     });
 
-    test("leaves included files that checkout did not write", async () => {
+    test("leaves conditional includes that checkout did not write", async () => {
       const gitDir = join(realpathSync(repoDir), ".git");
       const unrelated = [
         join(tempDir, "release.config"),

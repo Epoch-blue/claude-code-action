@@ -67,7 +67,7 @@ export async function configureGitAuth(
  * `--unset-all` on the local config cannot touch an include-provided value, so
  * the checkout credential (typically the workflow GITHUB_TOKEN) would stay
  * usable by git for the rest of the job. Clear the header from the local
- * config AND from checkout's included credentials file.
+ * config AND from the files it includes (see listIncludedCredentialFiles).
  */
 export async function replaceCheckoutCredentials(
   githubToken: string,
@@ -85,7 +85,7 @@ export async function replaceCheckoutCredentials(
   } catch {
     // No extraheader in the local config (expected on the v6+ include layout).
   }
-  for (const path of await listCheckoutCredentialFiles()) {
+  for (const path of await listIncludedCredentialFiles()) {
     try {
       await $`git config --file ${path} --unset-all ${extraheaderKey}`;
       removedHeader = true;
@@ -130,14 +130,13 @@ export async function replaceCheckoutCredentials(
 }
 
 /**
- * Files that actions/checkout wrote for this job and the local config includes
- * through `include.path` or `includeIf.<condition>.path`. Other included files
- * belong to the runner or repository and are left alone: one may hold a
- * credential for another branch, or an empty header that suppresses one.
+ * Included files to clear the checkout header from: every `include.path`, and
+ * each `includeIf.<condition>.path` that is checkout's own credentials file
+ * under RUNNER_TEMP. Other conditional includes belong to the runner or
+ * repository and are left alone: one may hold a credential for another branch,
+ * or an empty header that suppresses one.
  */
-async function listCheckoutCredentialFiles(): Promise<string[]> {
-  const runnerTemp = process.env.RUNNER_TEMP;
-  if (!runnerTemp) return [];
+async function listIncludedCredentialFiles(): Promise<string[]> {
   let output: string;
   try {
     output =
@@ -145,15 +144,22 @@ async function listCheckoutCredentialFiles(): Promise<string[]> {
   } catch {
     return []; // No include entries in the local config.
   }
+  const runnerTemp = process.env.RUNNER_TEMP;
+  const isCheckoutFile = (path: string) =>
+    !!runnerTemp &&
+    CHECKOUT_CREDENTIALS_FILE.test(basename(path)) &&
+    resolve(dirname(path)) === resolve(runnerTemp);
+  const paths: string[] = [];
   // --null prints each entry as "<key>\n<value>\0", so keys and paths may hold spaces.
-  const paths = output
-    .split("\0")
-    .map((entry) => entry.slice(entry.indexOf("\n") + 1).trim())
-    .filter(
-      (path) =>
-        CHECKOUT_CREDENTIALS_FILE.test(basename(path)) &&
-        resolve(dirname(path)) === resolve(runnerTemp),
-    );
+  for (const entry of output.split("\0")) {
+    const newline = entry.indexOf("\n");
+    if (newline < 0) continue;
+    const key = entry.slice(0, newline);
+    const path = entry.slice(newline + 1).trim();
+    if (path && (key === "include.path" || isCheckoutFile(path))) {
+      paths.push(path);
+    }
+  }
   return [...new Set(paths)];
 }
 

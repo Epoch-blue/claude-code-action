@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { execFileSync } from "child_process";
-import { mkdtempSync, rmSync, statSync } from "fs";
+import { mkdtempSync, realpathSync, rmSync, statSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import {
@@ -45,6 +45,14 @@ function runGit(args: string[], cwd?: string): string {
 function gitConfigGetAll(key: string): string {
   try {
     return runGit(["config", "--local", "--get-all", key]);
+  } catch {
+    return "";
+  }
+}
+
+function effectiveConfig(key: string): string {
+  try {
+    return runGit(["config", "--local", "--includes", "--get-all", key]);
   } catch {
     return "";
   }
@@ -148,6 +156,66 @@ describe("git-config", () => {
       expect(gitConfigGetAll("credential.helper")).toBe(helperPath);
       expect(statSync(helperPath).mode & 0o777).toBe(0o700);
       expect(process.env.GH_TOKEN).toBe("helper-token");
+    });
+
+    test("removes the header from configs included by checkout v6+", async () => {
+      git(["config", "--local", "--unset-all", EXTRAHEADER_KEY]);
+      const credentialsPath = join(tempDir, "git-credentials-abc.config");
+      runGit([
+        "config",
+        "--file",
+        credentialsPath,
+        EXTRAHEADER_KEY,
+        "AUTHORIZATION: basic included",
+      ]);
+      const gitDir = join(realpathSync(repoDir), ".git");
+      git([
+        "config",
+        "--local",
+        `includeIf.gitdir:${gitDir}.path`,
+        credentialsPath,
+      ]);
+      git([
+        "config",
+        "--local",
+        `includeIf.gitdir:${gitDir}/worktrees/*.path`,
+        credentialsPath,
+      ]);
+      git([
+        "config",
+        "--local",
+        "includeIf.gitdir:/github/workspace/.git.path",
+        "/github/runner_temp/git-credentials-abc.config",
+      ]);
+      expect(effectiveConfig(EXTRAHEADER_KEY)).toContain("basic included");
+
+      await replaceCheckoutCredentials(
+        "test-token",
+        createMockAutomationContext(),
+      );
+
+      expect(effectiveConfig(EXTRAHEADER_KEY)).toBe("");
+      expect(remoteUrl()).toContain("x-access-token:test-token@");
+    });
+
+    test("removes the header from a plain include.path config", async () => {
+      git(["config", "--local", "--unset-all", EXTRAHEADER_KEY]);
+      const credentialsPath = join(tempDir, "included with space.config");
+      runGit([
+        "config",
+        "--file",
+        credentialsPath,
+        EXTRAHEADER_KEY,
+        "AUTHORIZATION: basic included",
+      ]);
+      git(["config", "--local", "include.path", credentialsPath]);
+
+      await replaceCheckoutCredentials(
+        "test-token",
+        createMockAutomationContext(),
+      );
+
+      expect(effectiveConfig(EXTRAHEADER_KEY)).toBe("");
     });
 
     test("succeeds when there is no checkout extraheader to remove", async () => {

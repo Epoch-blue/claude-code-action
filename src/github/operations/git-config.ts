@@ -60,12 +60,13 @@ export async function configureGitAuth(
  * actions/checkout < v6 stored the header directly in the repo-local config,
  * where `git config --unset-all` removes it. Since v6.0.0 (backported to
  * v5.0.1 and v4.3.1) the header is written to a separate file under
- * RUNNER_TEMP that the repo config pulls in via `include.path`; `--unset-all`
- * on the local config cannot touch an include-provided value, so the removal
- * was a silent no-op and the checkout credential (typically the workflow
- * GITHUB_TOKEN) stayed usable by git for the rest of the job. Clear the
- * header from the local config AND from every included file so it can no
- * longer authenticate while Claude runs.
+ * RUNNER_TEMP. The repo config pulls it in through
+ * `includeIf.gitdir:<path>.path` entries (host, container and worktree
+ * variants), or `include.path` when checkout writes to a global config.
+ * `--unset-all` on the local config cannot touch an include-provided value, so
+ * the checkout credential (typically the workflow GITHUB_TOKEN) would stay
+ * usable by git for the rest of the job. Clear the header from the local
+ * config AND from every file it includes, conditionally or not.
  */
 export async function replaceCheckoutCredentials(
   githubToken: string,
@@ -83,21 +84,13 @@ export async function replaceCheckoutCredentials(
   } catch {
     // No extraheader in the local config (expected on the v6+ include layout).
   }
-  try {
-    const includePaths =
-      await $`git config --local --get-all include.path`.text();
-    for (const includePath of includePaths.split("\n")) {
-      const path = includePath.trim();
-      if (!path) continue;
-      try {
-        await $`git config --file ${path} --unset-all ${extraheaderKey}`;
-        removedHeader = true;
-      } catch {
-        // This include does not define the header; leave it untouched.
-      }
+  for (const path of await listIncludedConfigFiles()) {
+    try {
+      await $`git config --file ${path} --unset-all ${extraheaderKey}`;
+      removedHeader = true;
+    } catch {
+      // Missing (e.g. a container-side path) or no header; leave it untouched.
     }
-  } catch {
-    // No include.path entries in the local config.
   }
   console.log(
     removedHeader
@@ -133,6 +126,23 @@ export async function replaceCheckoutCredentials(
     await $`git remote set-url origin ${remoteUrl}`;
     console.log("✓ Updated remote URL with authentication token");
   }
+}
+
+/** Paths of every `include.path` and `includeIf.<condition>.path` in the local config. */
+async function listIncludedConfigFiles(): Promise<string[]> {
+  let output: string;
+  try {
+    output =
+      await $`git config --local --null --get-regexp ${"^include(if\\..+)?\\.path$"}`.text();
+  } catch {
+    return []; // No include entries in the local config.
+  }
+  // --null prints each entry as "<key>\n<value>\0", so keys and paths may hold spaces.
+  const paths = output
+    .split("\0")
+    .map((entry) => entry.slice(entry.indexOf("\n") + 1).trim())
+    .filter((path) => path);
+  return [...new Set(paths)];
 }
 
 /**

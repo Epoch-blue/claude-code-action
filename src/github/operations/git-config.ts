@@ -58,9 +58,8 @@ export async function configureGitAuth(
  * commit signing where no other git configuration is needed.
  *
  * actions/checkout < v6 stored the header directly in the repo-local config,
- * where `git config --unset-all` removes it. Since v6.0.0 (backported to
- * v5.0.1 and v4.3.1) the header is written to a separate file under
- * RUNNER_TEMP. The repo config pulls it in through
+ * where `git config --unset-all` removes it. Since v6.0.0 the header is
+ * written to a separate file under RUNNER_TEMP. The repo config pulls it in through
  * `includeIf.gitdir:<path>.path` entries (host, container and worktree
  * variants), or `include.path` when checkout writes to a global config.
  * `--unset-all` on the local config cannot touch an include-provided value, so

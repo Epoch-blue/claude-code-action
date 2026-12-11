@@ -13,8 +13,9 @@ import type { GitHubContext } from "../context";
 import { GITHUB_SERVER_URL } from "../api/config";
 
 const SSH_SIGNING_KEY_PATH = join(homedir(), ".ssh", "claude_signing_key");
-// The name actions/checkout v6+ gives its credentials file, and matches in its own cleanup.
-const CHECKOUT_CREDENTIALS_FILE = /^git-credentials-[0-9a-f-]+\.config$/i;
+// actions/checkout v6+ names its credentials file git-credentials-<randomUUID()>.config.
+const CHECKOUT_CREDENTIALS_FILE =
+  /^git-credentials-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.config$/i;
 
 type GitUser = {
   login: string;

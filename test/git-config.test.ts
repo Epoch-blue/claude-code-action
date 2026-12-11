@@ -179,7 +179,10 @@ describe("git-config", () => {
     test("removes the header from the credentials file checkout v6+ includes", async () => {
       git(["config", "--local", "--unset-all", EXTRAHEADER_KEY]);
       const credentialsPath = writeHeaderFile(
-        join(runnerTemp, "git-credentials-0f1e-2d3c.config"),
+        join(
+          runnerTemp,
+          "git-credentials-3f2b9c1e-8d4a-4f6b-9e2c-1a5d7b8c9e0f.config",
+        ),
       );
       const gitDir = join(realpathSync(repoDir), ".git");
       git([
@@ -198,7 +201,7 @@ describe("git-config", () => {
         "config",
         "--local",
         "includeIf.gitdir:/github/workspace/.git.path",
-        "/github/runner_temp/git-credentials-0f1e-2d3c.config",
+        "/github/runner_temp/git-credentials-3f2b9c1e-8d4a-4f6b-9e2c-1a5d7b8c9e0f.config",
       ]);
       expect(effectiveConfig(EXTRAHEADER_KEY)).toContain("basic included");
 
@@ -230,8 +233,12 @@ describe("git-config", () => {
       const gitDir = join(realpathSync(repoDir), ".git");
       const unrelated = [
         join(tempDir, "release.config"),
-        join(tempDir, "git-credentials-abc.config"),
+        join(
+          tempDir,
+          "git-credentials-3f2b9c1e-8d4a-4f6b-9e2c-1a5d7b8c9e0f.config",
+        ),
         join(runnerTemp, "release.config"),
+        join(runnerTemp, "git-credentials-a1b2c3d.config"),
       ];
       for (const path of unrelated) {
         writeHeaderFile(path);

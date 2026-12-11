@@ -7,12 +7,14 @@
 
 import { $ } from "bun";
 import { mkdir, writeFile, rm } from "fs/promises";
-import { join } from "path";
+import { basename, dirname, join, resolve } from "path";
 import { homedir } from "os";
 import type { GitHubContext } from "../context";
 import { GITHUB_SERVER_URL } from "../api/config";
 
 const SSH_SIGNING_KEY_PATH = join(homedir(), ".ssh", "claude_signing_key");
+// The name actions/checkout v6+ gives its credentials file, and matches in its own cleanup.
+const CHECKOUT_CREDENTIALS_FILE = /^git-credentials-[0-9a-f-]+\.config$/i;
 
 type GitUser = {
   login: string;
@@ -65,7 +67,7 @@ export async function configureGitAuth(
  * `--unset-all` on the local config cannot touch an include-provided value, so
  * the checkout credential (typically the workflow GITHUB_TOKEN) would stay
  * usable by git for the rest of the job. Clear the header from the local
- * config AND from every file it includes, conditionally or not.
+ * config AND from checkout's included credentials file.
  */
 export async function replaceCheckoutCredentials(
   githubToken: string,
@@ -83,7 +85,7 @@ export async function replaceCheckoutCredentials(
   } catch {
     // No extraheader in the local config (expected on the v6+ include layout).
   }
-  for (const path of await listIncludedConfigFiles()) {
+  for (const path of await listCheckoutCredentialFiles()) {
     try {
       await $`git config --file ${path} --unset-all ${extraheaderKey}`;
       removedHeader = true;
@@ -127,8 +129,15 @@ export async function replaceCheckoutCredentials(
   }
 }
 
-/** Paths of every `include.path` and `includeIf.<condition>.path` in the local config. */
-async function listIncludedConfigFiles(): Promise<string[]> {
+/**
+ * Files that actions/checkout wrote for this job and the local config includes
+ * through `include.path` or `includeIf.<condition>.path`. Other included files
+ * belong to the runner or repository and are left alone: one may hold a
+ * credential for another branch, or an empty header that suppresses one.
+ */
+async function listCheckoutCredentialFiles(): Promise<string[]> {
+  const runnerTemp = process.env.RUNNER_TEMP;
+  if (!runnerTemp) return [];
   let output: string;
   try {
     output =
@@ -140,7 +149,11 @@ async function listIncludedConfigFiles(): Promise<string[]> {
   const paths = output
     .split("\0")
     .map((entry) => entry.slice(entry.indexOf("\n") + 1).trim())
-    .filter((path) => path);
+    .filter(
+      (path) =>
+        CHECKOUT_CREDENTIALS_FILE.test(basename(path)) &&
+        resolve(dirname(path)) === resolve(runnerTemp),
+    );
   return [...new Set(paths)];
 }
 

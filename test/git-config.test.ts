@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { execFileSync } from "child_process";
-import { mkdtempSync, realpathSync, rmSync, statSync } from "fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import {
@@ -58,6 +58,17 @@ function effectiveConfig(key: string): string {
   }
 }
 
+function writeHeaderFile(path: string): string {
+  runGit([
+    "config",
+    "--file",
+    path,
+    EXTRAHEADER_KEY,
+    "AUTHORIZATION: basic included",
+  ]);
+  return path;
+}
+
 function remoteUrl(): string {
   return runGit(["remote", "get-url", "origin"]);
 }
@@ -69,6 +80,8 @@ describe("git-config", () => {
   let originalActionPath: string | undefined;
   let originalNonWriteUsers: string | undefined;
   let originalGhToken: string | undefined;
+  let originalRunnerTemp: string | undefined;
+  let runnerTemp: string;
   let originalGitEnv: Record<string, string | undefined>;
   let consoleLogSpy: any;
 
@@ -77,6 +90,7 @@ describe("git-config", () => {
     originalActionPath = process.env.GITHUB_ACTION_PATH;
     originalNonWriteUsers = process.env.ALLOWED_NON_WRITE_USERS;
     originalGhToken = process.env.GH_TOKEN;
+    originalRunnerTemp = process.env.RUNNER_TEMP;
     delete process.env.ALLOWED_NON_WRITE_USERS;
     originalGitEnv = {};
     for (const name of GIT_ENV_OVERRIDES) {
@@ -88,6 +102,9 @@ describe("git-config", () => {
     repoDir = join(tempDir, "repo");
     runGit(["init", repoDir]);
     process.env.GITHUB_ACTION_PATH = tempDir;
+    runnerTemp = join(tempDir, "runner temp");
+    mkdirSync(runnerTemp);
+    process.env.RUNNER_TEMP = runnerTemp;
     process.chdir(repoDir);
 
     git(["remote", "add", "origin", `https://${SERVER.host}/test/repo.git`]);
@@ -118,6 +135,7 @@ describe("git-config", () => {
     restoreEnv("GITHUB_ACTION_PATH", originalActionPath);
     restoreEnv("ALLOWED_NON_WRITE_USERS", originalNonWriteUsers);
     restoreEnv("GH_TOKEN", originalGhToken);
+    restoreEnv("RUNNER_TEMP", originalRunnerTemp);
     for (const name of GIT_ENV_OVERRIDES) {
       restoreEnv(name, originalGitEnv[name]);
     }
@@ -158,16 +176,11 @@ describe("git-config", () => {
       expect(process.env.GH_TOKEN).toBe("helper-token");
     });
 
-    test("removes the header from configs included by checkout v6+", async () => {
+    test("removes the header from the credentials file checkout v6+ includes", async () => {
       git(["config", "--local", "--unset-all", EXTRAHEADER_KEY]);
-      const credentialsPath = join(tempDir, "git-credentials-abc.config");
-      runGit([
-        "config",
-        "--file",
-        credentialsPath,
-        EXTRAHEADER_KEY,
-        "AUTHORIZATION: basic included",
-      ]);
+      const credentialsPath = writeHeaderFile(
+        join(runnerTemp, "git-credentials-0f1e-2d3c.config"),
+      );
       const gitDir = join(realpathSync(repoDir), ".git");
       git([
         "config",
@@ -185,7 +198,7 @@ describe("git-config", () => {
         "config",
         "--local",
         "includeIf.gitdir:/github/workspace/.git.path",
-        "/github/runner_temp/git-credentials-abc.config",
+        "/github/runner_temp/git-credentials-0f1e-2d3c.config",
       ]);
       expect(effectiveConfig(EXTRAHEADER_KEY)).toContain("basic included");
 
@@ -198,16 +211,11 @@ describe("git-config", () => {
       expect(remoteUrl()).toContain("x-access-token:test-token@");
     });
 
-    test("removes the header from a plain include.path config", async () => {
+    test("removes the header from a credentials file under include.path", async () => {
       git(["config", "--local", "--unset-all", EXTRAHEADER_KEY]);
-      const credentialsPath = join(tempDir, "included with space.config");
-      runGit([
-        "config",
-        "--file",
-        credentialsPath,
-        EXTRAHEADER_KEY,
-        "AUTHORIZATION: basic included",
-      ]);
+      const credentialsPath = writeHeaderFile(
+        join(runnerTemp, "git-credentials-abc.config"),
+      );
       git(["config", "--local", "include.path", credentialsPath]);
 
       await replaceCheckoutCredentials(
@@ -216,6 +224,36 @@ describe("git-config", () => {
       );
 
       expect(effectiveConfig(EXTRAHEADER_KEY)).toBe("");
+    });
+
+    test("leaves included files that checkout did not write", async () => {
+      const gitDir = join(realpathSync(repoDir), ".git");
+      const unrelated = [
+        join(tempDir, "release.config"),
+        join(tempDir, "git-credentials-abc.config"),
+        join(runnerTemp, "release.config"),
+      ];
+      for (const path of unrelated) {
+        writeHeaderFile(path);
+        git([
+          "config",
+          "--local",
+          "--add",
+          `includeIf.gitdir:${gitDir}.path`,
+          path,
+        ]);
+      }
+
+      await replaceCheckoutCredentials(
+        "test-token",
+        createMockAutomationContext(),
+      );
+
+      for (const path of unrelated) {
+        expect(
+          runGit(["config", "--file", path, "--get", EXTRAHEADER_KEY]),
+        ).toBe("AUTHORIZATION: basic included");
+      }
     });
 
     test("succeeds when there is no checkout extraheader to remove", async () => {

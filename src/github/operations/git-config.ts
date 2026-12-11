@@ -7,12 +7,15 @@
 
 import { $ } from "bun";
 import { mkdir, writeFile, rm } from "fs/promises";
-import { join } from "path";
+import { basename, dirname, join, resolve } from "path";
 import { homedir } from "os";
 import type { GitHubContext } from "../context";
 import { GITHUB_SERVER_URL } from "../api/config";
 
 const SSH_SIGNING_KEY_PATH = join(homedir(), ".ssh", "claude_signing_key");
+// actions/checkout v6+ names its credentials file git-credentials-<randomUUID()>.config.
+const CHECKOUT_CREDENTIALS_FILE =
+  /^git-credentials-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.config$/i;
 
 type GitUser = {
   login: string;
@@ -58,14 +61,14 @@ export async function configureGitAuth(
  * commit signing where no other git configuration is needed.
  *
  * actions/checkout < v6 stored the header directly in the repo-local config,
- * where `git config --unset-all` removes it. Since v6.0.0 (backported to
- * v5.0.1 and v4.3.1) the header is written to a separate file under
- * RUNNER_TEMP that the repo config pulls in via `include.path`; `--unset-all`
- * on the local config cannot touch an include-provided value, so the removal
- * was a silent no-op and the checkout credential (typically the workflow
- * GITHUB_TOKEN) stayed usable by git for the rest of the job. Clear the
- * header from the local config AND from every included file so it can no
- * longer authenticate while Claude runs.
+ * where `git config --unset-all` removes it. Since v6.0.0 the header is
+ * written to a separate file under RUNNER_TEMP. The repo config pulls it in through
+ * `includeIf.gitdir:<path>.path` entries (host, container and worktree
+ * variants), or `include.path` when checkout writes to a global config.
+ * `--unset-all` on the local config cannot touch an include-provided value, so
+ * the checkout credential (typically the workflow GITHUB_TOKEN) would stay
+ * usable by git for the rest of the job. Clear the header from the local
+ * config AND from the files it includes (see listIncludedCredentialFiles).
  */
 export async function replaceCheckoutCredentials(
   githubToken: string,
@@ -83,21 +86,13 @@ export async function replaceCheckoutCredentials(
   } catch {
     // No extraheader in the local config (expected on the v6+ include layout).
   }
-  try {
-    const includePaths =
-      await $`git config --local --get-all include.path`.text();
-    for (const includePath of includePaths.split("\n")) {
-      const path = includePath.trim();
-      if (!path) continue;
-      try {
-        await $`git config --file ${path} --unset-all ${extraheaderKey}`;
-        removedHeader = true;
-      } catch {
-        // This include does not define the header; leave it untouched.
-      }
+  for (const path of await listIncludedCredentialFiles()) {
+    try {
+      await $`git config --file ${path} --unset-all ${extraheaderKey}`;
+      removedHeader = true;
+    } catch {
+      // Missing (e.g. a container-side path) or no header; leave it untouched.
     }
-  } catch {
-    // No include.path entries in the local config.
   }
   console.log(
     removedHeader
@@ -133,6 +128,40 @@ export async function replaceCheckoutCredentials(
     await $`git remote set-url origin ${remoteUrl}`;
     console.log("✓ Updated remote URL with authentication token");
   }
+}
+
+/**
+ * Included files to clear the checkout header from: every `include.path`, and
+ * each `includeIf.<condition>.path` that is checkout's own credentials file
+ * under RUNNER_TEMP. Other conditional includes belong to the runner or
+ * repository and are left alone: one may hold a credential for another branch,
+ * or an empty header that suppresses one.
+ */
+async function listIncludedCredentialFiles(): Promise<string[]> {
+  let output: string;
+  try {
+    output =
+      await $`git config --local --null --get-regexp ${"^include(if\\..+)?\\.path$"}`.text();
+  } catch {
+    return []; // No include entries in the local config.
+  }
+  const runnerTemp = process.env.RUNNER_TEMP;
+  const isCheckoutFile = (path: string) =>
+    !!runnerTemp &&
+    CHECKOUT_CREDENTIALS_FILE.test(basename(path)) &&
+    resolve(dirname(path)) === resolve(runnerTemp);
+  const paths: string[] = [];
+  // --null prints each entry as "<key>\n<value>\0", so keys and paths may hold spaces.
+  for (const entry of output.split("\0")) {
+    const newline = entry.indexOf("\n");
+    if (newline < 0) continue;
+    const key = entry.slice(0, newline);
+    const path = entry.slice(newline + 1).trim();
+    if (path && (key === "include.path" || isCheckoutFile(path))) {
+      paths.push(path);
+    }
+  }
+  return [...new Set(paths)];
 }
 
 /**

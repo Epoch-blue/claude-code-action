@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { execFileSync } from "child_process";
-import { mkdtempSync, rmSync, statSync } from "fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import {
@@ -18,6 +18,7 @@ const NOREPLY_DOMAIN =
     ? "users.noreply.github.com"
     : `users.noreply.${SERVER.hostname}`;
 const EXTRAHEADER_KEY = `http.${GITHUB_SERVER_URL}/.extraheader`;
+const HELPER_KEY = `credential.https://${SERVER.host}.helper`;
 
 // git exports these into hooks (e.g. a pre-commit hook running the test
 // suite); if inherited they would point every git command below at the
@@ -50,6 +51,25 @@ function gitConfigGetAll(key: string): string {
   }
 }
 
+function effectiveConfig(key: string): string {
+  try {
+    return runGit(["config", "--local", "--includes", "--get-all", key]);
+  } catch {
+    return "";
+  }
+}
+
+function writeHeaderFile(path: string): string {
+  runGit([
+    "config",
+    "--file",
+    path,
+    EXTRAHEADER_KEY,
+    "AUTHORIZATION: basic included",
+  ]);
+  return path;
+}
+
 function remoteUrl(): string {
   return runGit(["remote", "get-url", "origin"]);
 }
@@ -61,6 +81,8 @@ describe("git-config", () => {
   let originalActionPath: string | undefined;
   let originalNonWriteUsers: string | undefined;
   let originalGhToken: string | undefined;
+  let originalRunnerTemp: string | undefined;
+  let runnerTemp: string;
   let originalGitEnv: Record<string, string | undefined>;
   let consoleLogSpy: any;
 
@@ -69,6 +91,7 @@ describe("git-config", () => {
     originalActionPath = process.env.GITHUB_ACTION_PATH;
     originalNonWriteUsers = process.env.ALLOWED_NON_WRITE_USERS;
     originalGhToken = process.env.GH_TOKEN;
+    originalRunnerTemp = process.env.RUNNER_TEMP;
     delete process.env.ALLOWED_NON_WRITE_USERS;
     originalGitEnv = {};
     for (const name of GIT_ENV_OVERRIDES) {
@@ -80,6 +103,9 @@ describe("git-config", () => {
     repoDir = join(tempDir, "repo");
     runGit(["init", repoDir]);
     process.env.GITHUB_ACTION_PATH = tempDir;
+    runnerTemp = join(tempDir, "runner temp");
+    mkdirSync(runnerTemp);
+    process.env.RUNNER_TEMP = runnerTemp;
     process.chdir(repoDir);
 
     git(["remote", "add", "origin", `https://${SERVER.host}/test/repo.git`]);
@@ -110,6 +136,7 @@ describe("git-config", () => {
     restoreEnv("GITHUB_ACTION_PATH", originalActionPath);
     restoreEnv("ALLOWED_NON_WRITE_USERS", originalNonWriteUsers);
     restoreEnv("GH_TOKEN", originalGhToken);
+    restoreEnv("RUNNER_TEMP", originalRunnerTemp);
     for (const name of GIT_ENV_OVERRIDES) {
       restoreEnv(name, originalGitEnv[name]);
     }
@@ -142,12 +169,182 @@ describe("git-config", () => {
 
       expect(gitConfigGetAll(EXTRAHEADER_KEY)).toBe("");
       expect(remoteUrl()).toBe(
-        `https://${SERVER.host}/test-owner/test-repo.git`,
+        `https://x-access-token@${SERVER.host}/test-owner/test-repo.git`,
       );
       const helperPath = join(tempDir, ".git-credential-gh-token");
-      expect(gitConfigGetAll("credential.helper")).toBe(helperPath);
+      expect(gitConfigGetAll(HELPER_KEY)).toBe(`!'${helperPath}'`);
       expect(statSync(helperPath).mode & 0o777).toBe(0o700);
       expect(process.env.GH_TOKEN).toBe("helper-token");
+    });
+
+    test("removes the header from the credentials file checkout v6+ includes", async () => {
+      git(["config", "--local", "--unset-all", EXTRAHEADER_KEY]);
+      const credentialsPath = writeHeaderFile(
+        join(
+          runnerTemp,
+          "git-credentials-3f2b9c1e-8d4a-4f6b-9e2c-1a5d7b8c9e0f.config",
+        ),
+      );
+      const gitDir = join(realpathSync(repoDir), ".git");
+      git([
+        "config",
+        "--local",
+        `includeIf.gitdir:${gitDir}.path`,
+        credentialsPath,
+      ]);
+      git([
+        "config",
+        "--local",
+        `includeIf.gitdir:${gitDir}/worktrees/*.path`,
+        credentialsPath,
+      ]);
+      git([
+        "config",
+        "--local",
+        "includeIf.gitdir:/github/workspace/.git.path",
+        "/github/runner_temp/git-credentials-3f2b9c1e-8d4a-4f6b-9e2c-1a5d7b8c9e0f.config",
+      ]);
+      expect(effectiveConfig(EXTRAHEADER_KEY)).toContain("basic included");
+
+      await replaceCheckoutCredentials(
+        "test-token",
+        createMockAutomationContext(),
+      );
+
+      expect(effectiveConfig(EXTRAHEADER_KEY)).toBe("");
+      expect(remoteUrl()).toContain("x-access-token:test-token@");
+    });
+
+    test("removes the header from any include.path file", async () => {
+      git(["config", "--local", "--unset-all", EXTRAHEADER_KEY]);
+      const credentialsPath = writeHeaderFile(
+        join(tempDir, "included with space.config"),
+      );
+      git(["config", "--local", "include.path", credentialsPath]);
+
+      await replaceCheckoutCredentials(
+        "test-token",
+        createMockAutomationContext(),
+      );
+
+      expect(effectiveConfig(EXTRAHEADER_KEY)).toBe("");
+    });
+
+    test("leaves conditional includes that checkout did not write", async () => {
+      const gitDir = join(realpathSync(repoDir), ".git");
+      const unrelated = [
+        join(tempDir, "release.config"),
+        join(
+          tempDir,
+          "git-credentials-3f2b9c1e-8d4a-4f6b-9e2c-1a5d7b8c9e0f.config",
+        ),
+        join(runnerTemp, "release.config"),
+        join(runnerTemp, "git-credentials-a1b2c3d.config"),
+      ];
+      for (const path of unrelated) {
+        writeHeaderFile(path);
+        git([
+          "config",
+          "--local",
+          "--add",
+          `includeIf.gitdir:${gitDir}.path`,
+          path,
+        ]);
+      }
+
+      await replaceCheckoutCredentials(
+        "test-token",
+        createMockAutomationContext(),
+      );
+
+      for (const path of unrelated) {
+        expect(
+          runGit(["config", "--file", path, "--get", EXTRAHEADER_KEY]),
+        ).toBe("AUTHORIZATION: basic included");
+      }
+    });
+
+    describe("credential helper answers", () => {
+      const fill = (host: string, token: string) =>
+        execFileSync("git", ["credential", "fill"], {
+          cwd: repoDir,
+          encoding: "utf8",
+          input: `protocol=https\nhost=${host}\n\n`,
+          env: {
+            ...process.env,
+            GH_TOKEN: token,
+            GIT_CONFIG_GLOBAL: "/dev/null",
+            GIT_CONFIG_NOSYSTEM: "1",
+            GIT_ASKPASS: "echo",
+            GIT_TERMINAL_PROMPT: "0",
+          },
+        });
+
+      beforeEach(() => {
+        process.env.ALLOWED_NON_WRITE_USERS = "someone";
+      });
+
+      test("gives the token to this server", async () => {
+        await replaceCheckoutCredentials(
+          "helper-token",
+          createMockAutomationContext(),
+        );
+        expect(fill(SERVER.host, "helper-token")).toContain(
+          "password=helper-token",
+        );
+      });
+
+      test("gives the token to no other host", async () => {
+        await replaceCheckoutCredentials(
+          "helper-token",
+          createMockAutomationContext(),
+        );
+        expect(fill("other.example.com", "helper-token")).not.toContain(
+          "helper-token",
+        );
+      });
+
+      test("leaves it to other credentials when there is no token", async () => {
+        await replaceCheckoutCredentials(
+          "helper-token",
+          createMockAutomationContext(),
+        );
+        // GIT_ASKPASS is `echo`, which prints its prompt, so a password that
+        // isn't empty came from the next credential source.
+        expect(fill(SERVER.host, "")).toMatch(/password=.+/);
+      });
+
+      test("runs from a path with a space", async () => {
+        const spaced = join(tempDir, "action dir");
+        mkdirSync(spaced);
+        process.env.GITHUB_ACTION_PATH = spaced;
+        await replaceCheckoutCredentials(
+          "helper-token",
+          createMockAutomationContext(),
+        );
+        expect(fill(SERVER.host, "helper-token")).toContain(
+          "password=helper-token",
+        );
+      });
+    });
+
+    test("uses a credential helper when bots are allowed", async () => {
+      const context = createMockAutomationContext({
+        inputs: {
+          ...createMockAutomationContext().inputs,
+          allowedBots: "sentry-io[bot]",
+        },
+      } as any);
+
+      await replaceCheckoutCredentials("bot-token", context);
+
+      expect(remoteUrl()).toBe(
+        `https://x-access-token@${SERVER.host}/test-owner/test-repo.git`,
+      );
+      expect(gitConfigGetAll(HELPER_KEY)).toBe(
+        `!'${join(tempDir, ".git-credential-gh-token")}'`,
+      );
+      expect(process.env.GH_TOKEN).toBe("bot-token");
     });
 
     test("succeeds when there is no checkout extraheader to remove", async () => {
